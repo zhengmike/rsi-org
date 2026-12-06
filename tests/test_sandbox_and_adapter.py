@@ -12,6 +12,8 @@ from rsi_org.sandbox import (
     SignalProbe,
     TaskTimeoutError,
     UnauthorizedGateActionError,
+    can_use_linux_bwrap,
+    can_use_macos_seatbelt,
     check_work_order_scope,
     collect_git_touched_paths,
     ensure_isolated_worktree,
@@ -83,7 +85,7 @@ def test_os_sandbox_blocks_writes_outside_whitelist(tmp_path: Path) -> None:
         use_os_sandbox=True,
     )
     assert rc_ok == 0
-    if Path("/usr/bin/sandbox-exec").exists():
+    if can_use_macos_seatbelt() or can_use_linux_bwrap():
         rc_bad, _, _ = run_sandboxed_cmd(
             [sys.executable, "-c", f"open({str(forbidden_dir / 'bad.txt')!r}, 'w').write('no')"],
             cwd=allowed_dir,

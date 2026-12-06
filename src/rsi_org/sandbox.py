@@ -9,6 +9,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Literal
 import yaml
@@ -186,7 +187,10 @@ def _build_seatbelt_profile(writable_paths: list[Path]) -> str:
 
 
 def _wrap_os_sandbox(
-    base_argv: list[str], writable_paths: list[Path], use_os_sandbox: bool
+    base_argv: list[str],
+    writable_paths: list[Path],
+    use_os_sandbox: bool,
+    cwd: Path | None = None,
 ) -> list[str]:
     if not use_os_sandbox:
         return base_argv
@@ -194,9 +198,11 @@ def _wrap_os_sandbox(
         profile = _build_seatbelt_profile(writable_paths)
         return ["/usr/bin/sandbox-exec", "-p", profile, *base_argv]
     if sys.platform.startswith("linux") and can_use_linux_bwrap():
-        bwrap_cmd = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+        bwrap_cmd = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
         for p in writable_paths:
             rp = Path(p).resolve()
+            if not rp.exists():
+                continue
             bwrap_cmd.extend(["--bind", str(rp), str(rp)])
             if rp.name == ".git" and rp.is_dir():
                 hooks = rp / "hooks"
@@ -205,6 +211,8 @@ def _wrap_os_sandbox(
                     bwrap_cmd.extend(["--ro-bind", str(hooks), str(hooks)])
                 if cfg.exists():
                     bwrap_cmd.extend(["--ro-bind", str(cfg), str(cfg)])
+        if cwd is not None:
+            bwrap_cmd.extend(["--chdir", str(Path(cwd).resolve())])
         bwrap_cmd.extend(["--", *base_argv])
         return bwrap_cmd
     return base_argv
@@ -220,38 +228,55 @@ def run_sandboxed_cmd(
     stdin_data: str | None = None,
 ) -> tuple[int, str, str]:
     base_argv = ["/bin/sh", "-c", cmd] if isinstance(cmd, str) else list(cmd)
-    full_argv = _wrap_os_sandbox(base_argv, writable_paths, use_os_sandbox=use_os_sandbox)
     env = os.environ.copy()
+    effective_writable = list(writable_paths)
+    tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
     if use_os_sandbox and can_use_macos_seatbelt():
         env["TMPDIR"] = "/private/tmp"
+    elif (
+        use_os_sandbox
+        and sys.platform.startswith("linux")
+        and can_use_linux_bwrap()
+        and "TMPDIR" not in (env_extra or {})
+    ):
+        tmp_ctx = tempfile.TemporaryDirectory(prefix="rsi_bwrap_tmp_")
+        effective_writable.append(Path(tmp_ctx.name))
+        env["TMPDIR"] = tmp_ctx.name
     if env_extra:
         env.update(env_extra)
 
-    proc = subprocess.Popen(
-        full_argv,
-        cwd=str(cwd),
-        env=env,
-        stdin=subprocess.PIPE if stdin_data is not None else None,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
     try:
-        stdout, stderr = proc.communicate(input=stdin_data, timeout=timeout_seconds)
-        return proc.returncode, stdout, stderr
-    except subprocess.TimeoutExpired as exc:
+        full_argv = _wrap_os_sandbox(
+            base_argv, effective_writable, use_os_sandbox=use_os_sandbox, cwd=cwd
+        )
+        proc = subprocess.Popen(
+            full_argv,
+            cwd=str(cwd),
+            env=env,
+            stdin=subprocess.PIPE if stdin_data is not None else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
         try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            pass
-        time.sleep(0.2)
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            proc.kill()
-        proc.communicate()
-        raise TaskTimeoutError(f"Command timed out after {timeout_seconds}s: {cmd}") from exc
+            stdout, stderr = proc.communicate(input=stdin_data, timeout=timeout_seconds)
+            return proc.returncode, stdout, stderr
+        except subprocess.TimeoutExpired as exc:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+            time.sleep(0.2)
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                proc.kill()
+            proc.communicate()
+            raise TaskTimeoutError(f"Command timed out after {timeout_seconds}s: {cmd}") from exc
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
 
 
 def collect_git_touched_paths(
